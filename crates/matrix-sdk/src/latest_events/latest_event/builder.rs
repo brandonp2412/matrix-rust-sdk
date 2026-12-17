@@ -757,8 +757,13 @@ fn filter_any_message_like_event_content(
 
         // `m.room.encrypted`
         AnyMessageLikeEventContent::RoomEncrypted(_) => {
-            // **explicitly** not suitable.
-            filter_continue()
+            // Kite: an event that could not be decrypted (yet) is still the room's
+            // newest activity. Skipping it leaves rooms whose recent messages are
+            // undecryptable with no latest event at all, so they lose their
+            // timestamp and sort below rooms that have been quiet for weeks. Once
+            // the event is decrypted, the event cache replaces it and the latest
+            // event is computed again from its real content.
+            filter_break()
         }
 
         // Everything else is considered not suitable.
@@ -1045,7 +1050,7 @@ mod filter_tests {
                     ))
                     .into_event()
             }
-            is not a candidate
+            is a candidate
         );
     }
 
