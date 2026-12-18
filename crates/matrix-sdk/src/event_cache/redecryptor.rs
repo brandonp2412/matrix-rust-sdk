@@ -1933,4 +1933,149 @@ mod tests {
         assert_eq!(expected_room_id, room_id);
         assert!(generic_stream.is_empty());
     }
+
+    /// Kite: wait until the latest event value matches `predicate`.
+    async fn wait_for_latest_event(
+        subscriber: &mut eyeball::Subscriber<
+            matrix_sdk_base::latest_event::LatestEventValue,
+            eyeball::AsyncLock,
+        >,
+        predicate: impl Fn(&matrix_sdk_base::latest_event::LatestEventValue) -> bool,
+    ) -> matrix_sdk_base::latest_event::LatestEventValue {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let value = subscriber.get().await;
+                if predicate(&value) {
+                    return value;
+                }
+                subscriber.next().await;
+            }
+        })
+        .await
+        .expect("the latest event never reached the expected value")
+    }
+
+    fn latest_event_kind_is_utd(value: &matrix_sdk_base::latest_event::LatestEventValue) -> bool {
+        matches!(
+            value,
+            matrix_sdk_base::latest_event::LatestEventValue::Remote(event)
+                if matches!(event.kind, TimelineEventKind::UnableToDecrypt { .. })
+        )
+    }
+
+    fn latest_event_kind_is_decrypted(
+        value: &matrix_sdk_base::latest_event::LatestEventValue,
+    ) -> bool {
+        matches!(
+            value,
+            matrix_sdk_base::latest_event::LatestEventValue::Remote(event)
+                if matches!(event.kind, TimelineEventKind::Decrypted(_))
+        )
+    }
+
+    /// Kite: a room whose latest event was decrypted while nobody listened to it
+    /// must not keep showing the undecrypted event once it is listened to again.
+    #[async_test]
+    async fn test_latest_event_is_refreshed_after_redecryption_while_not_listening() {
+        let room_id = room_id!("!test:localhost");
+
+        let event_factory = EventFactory::new().room(room_id);
+        let (alice, bob, matrix_mock_server, _) = set_up_clients(room_id, true, false).await;
+
+        let (event, room_key) =
+            prepare_room(&matrix_mock_server, &event_factory, &alice, &bob, room_id).await;
+
+        let latest_events = bob.latest_events().await;
+        let mut subscriber = latest_events
+            .listen_and_subscribe_to_room(room_id)
+            .await
+            .unwrap()
+            .expect("Bob knows the room");
+
+        // Bob receives the event before the room key: it is the latest event, undecrypted.
+        matrix_mock_server
+            .mock_sync()
+            .ok_and_run(&bob, |builder| {
+                builder.add_joined_room(JoinedRoomBuilder::new(room_id).add_timeline_event(event));
+            })
+            .await;
+
+        wait_for_latest_event(&mut subscriber, latest_event_kind_is_utd).await;
+
+        // Nobody listens to the room anymore when the room key arrives.
+        latest_events.forget_room(room_id).await;
+        drop(subscriber);
+
+        let mut generic_stream = bob.event_cache().subscribe_to_room_generic_updates();
+
+        matrix_mock_server
+            .mock_sync()
+            .ok_and_run(&bob, |builder| {
+                builder.add_to_device_event(
+                    room_key.deserialize_as().expect("We should be able to deserialize the room key"),
+                );
+            })
+            .await;
+
+        // The event cache decrypts the event…
+        assert_let_timeout!(
+            Duration::from_secs(1),
+            Ok(RoomEventCacheGenericUpdate { room_id: expected_room_id }) = generic_stream.recv()
+        );
+        assert_eq!(expected_room_id, room_id);
+
+        // … but the stored latest event is still the undecrypted one.
+        let room = bob.get_room(room_id).unwrap();
+        assert!(latest_event_kind_is_utd(&room.latest_event()));
+
+        // Once the room is listened to again, the latest event is the decrypted event.
+        let mut subscriber = latest_events
+            .listen_and_subscribe_to_room(room_id)
+            .await
+            .unwrap()
+            .expect("Bob knows the room");
+
+        wait_for_latest_event(&mut subscriber, latest_event_kind_is_decrypted).await;
+        assert!(latest_event_kind_is_decrypted(&room.latest_event()));
+    }
+
+    /// Kite: the latest event is updated in place when the same event, which was
+    /// the latest event while undecrypted, gets decrypted.
+    #[async_test]
+    async fn test_latest_event_is_updated_when_it_is_decrypted() {
+        let room_id = room_id!("!test:localhost");
+
+        let event_factory = EventFactory::new().room(room_id);
+        let (alice, bob, matrix_mock_server, _) = set_up_clients(room_id, true, false).await;
+
+        let (event, room_key) =
+            prepare_room(&matrix_mock_server, &event_factory, &alice, &bob, room_id).await;
+
+        let latest_events = bob.latest_events().await;
+        let mut subscriber = latest_events
+            .listen_and_subscribe_to_room(room_id)
+            .await
+            .unwrap()
+            .expect("Bob knows the room");
+
+        matrix_mock_server
+            .mock_sync()
+            .ok_and_run(&bob, |builder| {
+                builder.add_joined_room(JoinedRoomBuilder::new(room_id).add_timeline_event(event));
+            })
+            .await;
+
+        wait_for_latest_event(&mut subscriber, latest_event_kind_is_utd).await;
+
+        matrix_mock_server
+            .mock_sync()
+            .ok_and_run(&bob, |builder| {
+                builder.add_to_device_event(
+                    room_key.deserialize_as().expect("We should be able to deserialize the room key"),
+                );
+            })
+            .await;
+
+        wait_for_latest_event(&mut subscriber, latest_event_kind_is_decrypted).await;
+    }
 }

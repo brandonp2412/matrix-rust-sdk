@@ -22,7 +22,9 @@ use eyeball::{AsyncLock, ObservableWriteGuard, SharedObservable, Subscriber};
 pub use matrix_sdk_base::latest_event::{
     LatestEventValue, LocalLatestEventValue, RemoteLatestEventValue,
 };
-use matrix_sdk_base::{RoomInfoNotableUpdateReasons, RoomState};
+use matrix_sdk_base::{
+    RoomInfoNotableUpdateReasons, RoomState, deserialized_responses::TimelineEventKind,
+};
 use ruma::{EventId, OwnedEventId, UserId, events::room::power_levels::RoomPowerLevels};
 use tracing::{error, info, instrument, trace, warn};
 
@@ -54,6 +56,9 @@ pub(super) struct LatestEvent {
 
     /// The latest event value.
     current_value: SharedObservable<LatestEventValue, AsyncLock>,
+
+    /// Kite: the undecrypted event for which a redecryption was last requested.
+    last_redecryption_request: Option<OwnedEventId>,
 }
 
 impl LatestEvent {
@@ -65,17 +70,63 @@ impl LatestEvent {
             Some(_thread_id) => LatestEventValue::default(),
             None => weak_room.get().map(|room| room.latest_event()).unwrap_or_default(),
         };
-        let is_none = latest_event_value.is_none();
+        // Kite: a restored value that is still an undecrypted event must be computed
+        // again too. The room key may have reached the client while nobody listened
+        // to this room (for example while the app only handled a push), so the event
+        // cache may already hold the decrypted event.
+        let needs_recompute = latest_event_value.is_none() || is_undecrypted(&latest_event_value);
 
-        With {
-            result: Self {
-                weak_room: weak_room.clone(),
-                _thread_id: thread_id.map(ToOwned::to_owned),
-                buffer_of_values_for_local_events: BufferOfValuesForLocalEvents::new(),
-                current_value: SharedObservable::new_async(latest_event_value),
-            },
-            with: is_none,
+        let mut this = Self {
+            weak_room: weak_room.clone(),
+            _thread_id: thread_id.map(ToOwned::to_owned),
+            buffer_of_values_for_local_events: BufferOfValuesForLocalEvents::new(),
+            current_value: SharedObservable::new_async(latest_event_value.clone()),
+            last_redecryption_request: None,
+        };
+        this.request_redecryption_if_undecrypted(&latest_event_value);
+
+        With { result: this, with: needs_recompute }
+    }
+
+    /// Kite: ask the event cache to try decrypting the latest event again when it
+    /// is still undecrypted.
+    ///
+    /// The event cache retries undecrypted events when it receives a room key,
+    /// but a key received while its redecryptor wasn't running is never retried,
+    /// which leaves the room list showing an undecrypted message for good. The
+    /// request is made once per event.
+    fn request_redecryption_if_undecrypted(&mut self, value: &LatestEventValue) {
+        let LatestEventValue::Remote(event) = value else {
+            return;
+        };
+        let TimelineEventKind::UnableToDecrypt { utd_info, .. } = &event.kind else {
+            return;
+        };
+        let Some(event_id) = event.event_id() else {
+            return;
+        };
+        if self.last_redecryption_request.as_deref() == Some(event_id) {
+            return;
         }
+        let Some(session_id) = utd_info.session_id.clone() else {
+            return;
+        };
+        let Some(room) = self.weak_room.get() else {
+            return;
+        };
+
+        self.last_redecryption_request = Some(event_id.to_owned());
+        #[cfg(feature = "e2e-encryption")]
+        room.client().event_cache().request_decryption(
+            crate::event_cache::DecryptionRetryRequest {
+                room_id: room.room_id().to_owned(),
+                utd_session_ids: std::collections::BTreeSet::from([session_id]),
+                refresh_info_session_ids: std::collections::BTreeSet::new(),
+            },
+        );
+
+        #[cfg(not(feature = "e2e-encryption"))]
+        let _ = (room, session_id);
     }
 
     /// Return a [`Subscriber`] to new values.
@@ -125,6 +176,7 @@ impl LatestEvent {
         };
 
         if let Some(new_value) = new_value {
+            self.request_redecryption_if_undecrypted(&new_value);
             self.update(new_value).await;
         }
 
@@ -247,8 +299,11 @@ impl LatestEvent {
                 // If both event IDs are known, do an update if they're different.
                 // If either is unknown, the two values cannot be compared, so do an update.
                 (previous, new) => match (previous.event_id(), new.event_id()) {
+                    // Kite: the same event is also updated once it has been decrypted,
+                    // since an undecrypted event can be the latest event value.
                     (Some(previous_event_id), Some(new_event_id)) => {
                         previous_event_id != new_event_id
+                            || is_undecrypted(previous) != is_undecrypted(new)
                     }
                     _ => true,
                 },
@@ -285,6 +340,15 @@ impl LatestEvent {
             error!(room_id = ?room.room_id(), ?error, "Failed to save the changes");
         }
     }
+}
+
+/// Kite: whether a value is a remote event that could not be decrypted (yet).
+fn is_undecrypted(value: &LatestEventValue) -> bool {
+    matches!(
+        value,
+        LatestEventValue::Remote(event)
+            if matches!(event.kind, TimelineEventKind::UnableToDecrypt { .. })
+    )
 }
 
 /// Semantic type similar to a tuple where the left part is the main result and

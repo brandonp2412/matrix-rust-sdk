@@ -293,6 +293,9 @@ impl RegisteredRooms {
             // usually) or the Send Queue. Maybe the system has migrated to a new version
             // and the `LatestEventValue` has been erased, while it is still possible to
             // compute a correct value.
+            //
+            // Kite: this is also the case when the restored value is an undecrypted event,
+            // because it may have been decrypted since it was stored.
             if is_latest_event_value_none {
                 let _ = latest_event_queue_sender
                     .send(LatestEventQueueUpdate::EventCache { room_id: room_id.to_owned() });
